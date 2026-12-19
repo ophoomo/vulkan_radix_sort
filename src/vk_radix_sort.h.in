@@ -1,6 +1,18 @@
 #ifndef VK_RADIX_SORT_H
 #define VK_RADIX_SORT_H
 
+/*
+ * vk_radix_sort: single-header Vulkan radix sort, usable from C (C99 or later) and C++.
+ *
+ * In exactly one C or C++ source file, define VRDX_IMPLEMENTATION before including this header:
+ *
+ *   #define VRDX_IMPLEMENTATION
+ *   #include "vk_radix_sort.h"
+ *
+ * The public API has C linkage, so the implementation may live in a C file and be called from
+ * C++, or vice versa.
+ */
+
 #include <vulkan/vulkan_core.h>
 
 #define VRDX_VERSION_MAJOR @VERSION_MAJOR@
@@ -8,18 +20,20 @@
 #define VRDX_VERSION_PATCH @VERSION_PATCH@
 #define VRDX_VERSION ((VRDX_VERSION_MAJOR << 22) | (VRDX_VERSION_MINOR << 12) | VRDX_VERSION_PATCH)
 
-struct VrdxSorter_T;
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /**
  * VrdxSorter creates pipelines.
  */
 VK_DEFINE_HANDLE(VrdxSorter)
 
-struct VrdxSorterCreateInfo {
+typedef struct VrdxSorterCreateInfo {
   VkPhysicalDevice physicalDevice;
   VkDevice device;
   VkPipelineCache pipelineCache;
-};
+} VrdxSorterCreateInfo;
 
 VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* pSorter);
 
@@ -30,10 +44,10 @@ typedef enum VrdxSortMode {
   VRDX_SORT_MODE_KEY_VALUE = 1,
 } VrdxSortMode;
 
-struct VrdxSorterStorageRequirements {
+typedef struct VrdxSorterStorageRequirements {
   VkDeviceSize size;
   VkBufferUsageFlags usage;
-};
+} VrdxSorterStorageRequirements;
 
 void vrdxGetSorterStorageRequirements(VrdxSorter sorter, uint32_t maxElementCount,
                                       VrdxSortMode sortMode,
@@ -60,7 +74,7 @@ void vrdxGetSorterStorageRequirements(VrdxSorter sorter, uint32_t maxElementCoun
  *   query + 2 + 3*i + 2:  downsweep i  (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
  *   query + 14:           sort end     (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
  */
-struct VrdxSortInfo {
+typedef struct VrdxSortInfo {
   // Element count: exact for direct sort; upper bound for indirect sort.
   uint32_t elementCount;
 
@@ -85,9 +99,13 @@ struct VrdxSortInfo {
   // Timestamp query pool: VK_NULL_HANDLE to skip. See comment above for slot layout.
   VkQueryPool queryPool;
   uint32_t query;
-};
+} VrdxSortInfo;
 
 void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSortInfo* pSortInfo);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif  // VK_RADIX_SORT_H
 
@@ -98,6 +116,9 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
 #include <vulkan/vulkan.h>
 #endif
 
+#include <stdlib.h>
+#include <string.h>
+
 // @SHADER_DATA:upsweep_slang@
 
 // @SHADER_DATA:spine_slang@
@@ -106,167 +127,233 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
 
 // @SHADER_DATA:downsweep_key_value_slang@
 
-constexpr uint32_t RADIX = 256;
-constexpr int WORKGROUP_SIZE = 512;
-constexpr int PARTITION_DIVISION = 8;
-constexpr int PARTITION_SIZE = PARTITION_DIVISION * WORKGROUP_SIZE;
-constexpr VkDeviceSize GPU_CACHE_LINE_SIZE = 256;
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-static uint32_t RoundUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
-static uint32_t Align(uint32_t a, uint32_t b) { return (a + b - 1) / b * b; }
-static VkDeviceSize Max(VkDeviceSize a, VkDeviceSize b) { return a > b ? a : b; }
+enum {
+  VRDX_RADIX = 256,
+  VRDX_WORKGROUP_SIZE = 512,
+  VRDX_PARTITION_DIVISION = 8,
+  VRDX_PARTITION_SIZE = VRDX_PARTITION_DIVISION * VRDX_WORKGROUP_SIZE,
+  VRDX_GPU_CACHE_LINE_SIZE = 256,
+  VRDX_BINDING_COUNT = 7,
+  VRDX_PIPELINE_COUNT = 4,
+};
 
-static VkDeviceSize HistogramSize(uint32_t elementCount, uint32_t align) {
-  return Align((4 * RADIX + RoundUp(elementCount, PARTITION_SIZE) * RADIX) * sizeof(uint32_t),
-               align);
+static uint32_t vrdxRoundUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+static VkDeviceSize vrdxAlign(VkDeviceSize a, VkDeviceSize b) { return (a + b - 1) / b * b; }
+static VkDeviceSize vrdxMax(VkDeviceSize a, VkDeviceSize b) { return a > b ? a : b; }
+
+static VkDeviceSize vrdxHistogramSize(uint32_t elementCount, VkDeviceSize align) {
+  return vrdxAlign(
+      (4 * VRDX_RADIX + (VkDeviceSize)vrdxRoundUp(elementCount, VRDX_PARTITION_SIZE) * VRDX_RADIX) *
+          sizeof(uint32_t),
+      align);
 }
 
-static VkDeviceSize InoutSize(uint32_t elementCount, uint32_t align) {
-  return Align(elementCount * sizeof(uint32_t), align);
+static VkDeviceSize vrdxInoutSize(uint32_t elementCount, VkDeviceSize align) {
+  return vrdxAlign((VkDeviceSize)elementCount * sizeof(uint32_t), align);
 }
 
 struct VrdxSorter_T {
-  VkDevice device = VK_NULL_HANDLE;
-  PFN_vkCmdPushDescriptorSet cmdPushDescriptorSet = VK_NULL_HANDLE;
+  VkDevice device;
+  PFN_vkCmdPushDescriptorSet cmdPushDescriptorSet;
 
-  VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
-  VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+  VkDescriptorSetLayout descriptorSetLayout;
+  VkPipelineLayout pipelineLayout;
 
-  VkPipeline upsweepPipeline = VK_NULL_HANDLE;
-  VkPipeline spinePipeline = VK_NULL_HANDLE;
-  VkPipeline downsweepPipeline = VK_NULL_HANDLE;
-  VkPipeline downsweepKeyValuePipeline = VK_NULL_HANDLE;
-  VkDeviceSize minStorageBufferOffsetAlignment = 16;
+  VkPipeline upsweepPipeline;
+  VkPipeline spinePipeline;
+  VkPipeline downsweepPipeline;
+  VkPipeline downsweepKeyValuePipeline;
+  VkDeviceSize minStorageBufferOffsetAlignment;
 };
 
-struct PushConstants {
+typedef struct VrdxPushConstants {
   uint32_t pass;
-};
+} VrdxPushConstants;
+
+typedef struct VrdxSorterStorageLayout {
+  VkDeviceSize size;
+  VkDeviceSize histogramOffset;
+  VkDeviceSize inoutOffset;
+  VkDeviceSize inoutSize;
+} VrdxSorterStorageLayout;
+
+static VkDescriptorBufferInfo vrdxBufferInfo(VkBuffer buffer, VkDeviceSize offset,
+                                             VkDeviceSize range) {
+  VkDescriptorBufferInfo info;
+  info.buffer = buffer;
+  info.offset = offset;
+  info.range = range;
+  return info;
+}
+
+static void vrdxComputeBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 srcStageMask,
+                               VkAccessFlags2 srcAccessMask) {
+  VkMemoryBarrier2 memoryBarrier2;
+  memset(&memoryBarrier2, 0, sizeof(memoryBarrier2));
+  memoryBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+  memoryBarrier2.srcStageMask = srcStageMask;
+  memoryBarrier2.srcAccessMask = srcAccessMask;
+  memoryBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  memoryBarrier2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+
+  VkDependencyInfo depInfo;
+  memset(&depInfo, 0, sizeof(depInfo));
+  depInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+  depInfo.memoryBarrierCount = 1;
+  depInfo.pMemoryBarriers = &memoryBarrier2;
+  vkCmdPipelineBarrier2(commandBuffer, &depInfo);
+}
 
 VkResult vrdxCreateSorter(const VrdxSorterCreateInfo* pCreateInfo, VrdxSorter* pSorter) {
   VkDevice device = pCreateInfo->device;
   VkPipelineCache pipelineCache = pCreateInfo->pipelineCache;
   VkResult result;
+  int i;
 
+  // All handles start as VK_NULL_HANDLE so the cleanup path below is safe at any point: Vulkan
+  // destroy functions accept VK_NULL_HANDLE as a no-op.
   VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-  VkShaderModule shaderModules[4] = {};
-  VkPipeline pipelines[4] = {};
-
-  // Destroys any resources created so far; safe to call at any point because all handles are
-  // initialized to VK_NULL_HANDLE and Vulkan destroy functions accept VK_NULL_HANDLE as a no-op.
-  auto cleanup = [&]() {
-    for (auto pipeline : pipelines) vkDestroyPipeline(device, pipeline, NULL);
-    for (auto shaderModule : shaderModules) vkDestroyShaderModule(device, shaderModule, NULL);
-    vkDestroyPipelineLayout(device, pipelineLayout, NULL);
-    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, NULL);
-  };
+  VkShaderModule shaderModules[VRDX_PIPELINE_COUNT];
+  VkPipeline pipelines[VRDX_PIPELINE_COUNT];
+  VrdxSorter sorter = NULL;
+  for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) {
+    shaderModules[i] = VK_NULL_HANDLE;
+    pipelines[i] = VK_NULL_HANDLE;
+  }
 
   // descriptor layout
-  constexpr int bindingCount = 7;
-  VkDescriptorSetLayoutBinding bindings[bindingCount];
-  for (int i = 0; i < bindingCount; ++i) {
-    bindings[i].binding = i;
+  VkDescriptorSetLayoutBinding bindings[VRDX_BINDING_COUNT];
+  memset(bindings, 0, sizeof(bindings));
+  for (i = 0; i < VRDX_BINDING_COUNT; ++i) {
+    bindings[i].binding = (uint32_t)i;
     bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[i].descriptorCount = 1;
     bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
 
-  VkDescriptorSetLayoutCreateInfo descriptorSetLayoutInfo = {
-      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  VkDescriptorSetLayoutCreateInfo descriptorSetLayoutInfo;
+  memset(&descriptorSetLayoutInfo, 0, sizeof(descriptorSetLayoutInfo));
+  descriptorSetLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   descriptorSetLayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
-  descriptorSetLayoutInfo.bindingCount = bindingCount;
+  descriptorSetLayoutInfo.bindingCount = VRDX_BINDING_COUNT;
   descriptorSetLayoutInfo.pBindings = bindings;
   result =
       vkCreateDescriptorSetLayout(device, &descriptorSetLayoutInfo, NULL, &descriptorSetLayout);
-  if (result != VK_SUCCESS) {
-    cleanup();
-    return result;
-  }
+  if (result != VK_SUCCESS) goto fail;
 
   // pipeline layout
-  VkPushConstantRange pushConstants = {};
+  VkPushConstantRange pushConstants;
   pushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   pushConstants.offset = 0;
-  pushConstants.size = sizeof(PushConstants);
+  pushConstants.size = sizeof(VrdxPushConstants);
 
-  VkPipelineLayoutCreateInfo pipelineLayoutInfo = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  VkPipelineLayoutCreateInfo pipelineLayoutInfo;
+  memset(&pipelineLayoutInfo, 0, sizeof(pipelineLayoutInfo));
+  pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   pipelineLayoutInfo.setLayoutCount = 1;
   pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
   pipelineLayoutInfo.pushConstantRangeCount = 1;
   pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
   result = vkCreatePipelineLayout(device, &pipelineLayoutInfo, NULL, &pipelineLayout);
-  if (result != VK_SUCCESS) {
-    cleanup();
-    return result;
-  }
+  if (result != VK_SUCCESS) goto fail;
 
   // pipelines: all 4 at once so the driver can parallelize compilation
-  const uint32_t* shaderCodes[4] = {
-      upsweep_slang,
-      spine_slang,
-      downsweep_slang,
-      downsweep_key_value_slang,
-  };
-  const size_t shaderSizes[4] = {
-      sizeof(upsweep_slang),
-      sizeof(spine_slang),
-      sizeof(downsweep_slang),
-      sizeof(downsweep_key_value_slang),
-  };
+  {
+    const uint32_t* shaderCodes[VRDX_PIPELINE_COUNT] = {
+        upsweep_slang,
+        spine_slang,
+        downsweep_slang,
+        downsweep_key_value_slang,
+    };
+    const size_t shaderSizes[VRDX_PIPELINE_COUNT] = {
+        sizeof(upsweep_slang),
+        sizeof(spine_slang),
+        sizeof(downsweep_slang),
+        sizeof(downsweep_key_value_slang),
+    };
 
-  for (int i = 0; i < 4; ++i) {
-    VkShaderModuleCreateInfo shaderModuleInfo = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    shaderModuleInfo.codeSize = shaderSizes[i];
-    shaderModuleInfo.pCode = shaderCodes[i];
-    result = vkCreateShaderModule(device, &shaderModuleInfo, NULL, &shaderModules[i]);
-    if (result != VK_SUCCESS) {
-      cleanup();
-      return result;
+    for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) {
+      VkShaderModuleCreateInfo shaderModuleInfo;
+      memset(&shaderModuleInfo, 0, sizeof(shaderModuleInfo));
+      shaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      shaderModuleInfo.codeSize = shaderSizes[i];
+      shaderModuleInfo.pCode = shaderCodes[i];
+      result = vkCreateShaderModule(device, &shaderModuleInfo, NULL, &shaderModules[i]);
+      if (result != VK_SUCCESS) goto fail;
     }
   }
 
-  VkComputePipelineCreateInfo pipelineInfos[4] = {};
-  for (int i = 0; i < 4; ++i) {
-    pipelineInfos[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipelineInfos[i].stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    pipelineInfos[i].stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    pipelineInfos[i].stage.module = shaderModules[i];
-    pipelineInfos[i].stage.pName = "main";
-    pipelineInfos[i].layout = pipelineLayout;
+  {
+    VkComputePipelineCreateInfo pipelineInfos[VRDX_PIPELINE_COUNT];
+    memset(pipelineInfos, 0, sizeof(pipelineInfos));
+    for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) {
+      pipelineInfos[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+      pipelineInfos[i].stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+      pipelineInfos[i].stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+      pipelineInfos[i].stage.module = shaderModules[i];
+      pipelineInfos[i].stage.pName = "main";
+      pipelineInfos[i].layout = pipelineLayout;
+    }
+
+    result = vkCreateComputePipelines(device, pipelineCache, VRDX_PIPELINE_COUNT, pipelineInfos,
+                                      NULL, pipelines);
+    if (result != VK_SUCCESS) goto fail;
   }
 
-  result = vkCreateComputePipelines(device, pipelineCache, 4, pipelineInfos, NULL, pipelines);
-  if (result != VK_SUCCESS) {
-    cleanup();
-    return result;
+  for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) {
+    vkDestroyShaderModule(device, shaderModules[i], NULL);
+    shaderModules[i] = VK_NULL_HANDLE;
   }
-  for (auto shaderModule : shaderModules) vkDestroyShaderModule(device, shaderModule, NULL);
 
-  auto property = VkPhysicalDeviceProperties{};
-  vkGetPhysicalDeviceProperties(pCreateInfo->physicalDevice, &property);
+  sorter = (VrdxSorter)calloc(1, sizeof(struct VrdxSorter_T));
+  if (!sorter) {
+    result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    goto fail;
+  }
+
+  {
+    VkPhysicalDeviceProperties property;
+    vkGetPhysicalDeviceProperties(pCreateInfo->physicalDevice, &property);
+    sorter->minStorageBufferOffsetAlignment = property.limits.minStorageBufferOffsetAlignment;
+  }
 
 #ifdef VOLK_H_
-  auto cmdPushDescriptorSet = vkCmdPushDescriptorSet;
+  sorter->cmdPushDescriptorSet = vkCmdPushDescriptorSet;
 #else
-  auto cmdPushDescriptorSet =
-      (PFN_vkCmdPushDescriptorSet)vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR");
+  // Vulkan 1.4 exposes push descriptors in core; fall back to the KHR name for older drivers.
+  sorter->cmdPushDescriptorSet =
+      (PFN_vkCmdPushDescriptorSet)vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSet");
+  if (!sorter->cmdPushDescriptorSet)
+    sorter->cmdPushDescriptorSet =
+        (PFN_vkCmdPushDescriptorSet)vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR");
+  if (!sorter->cmdPushDescriptorSet) {
+    result = VK_ERROR_EXTENSION_NOT_PRESENT;
+    goto fail;
+  }
 #endif
 
-  *pSorter = new VrdxSorter_T();
-  (*pSorter)->device = device;
-  (*pSorter)->cmdPushDescriptorSet = cmdPushDescriptorSet;
+  sorter->device = device;
+  sorter->descriptorSetLayout = descriptorSetLayout;
+  sorter->pipelineLayout = pipelineLayout;
+  sorter->upsweepPipeline = pipelines[0];
+  sorter->spinePipeline = pipelines[1];
+  sorter->downsweepPipeline = pipelines[2];
+  sorter->downsweepKeyValuePipeline = pipelines[3];
 
-  (*pSorter)->descriptorSetLayout = descriptorSetLayout;
-  (*pSorter)->pipelineLayout = pipelineLayout;
-
-  (*pSorter)->upsweepPipeline = pipelines[0];
-  (*pSorter)->spinePipeline = pipelines[1];
-  (*pSorter)->downsweepPipeline = pipelines[2];
-  (*pSorter)->downsweepKeyValuePipeline = pipelines[3];
-  (*pSorter)->minStorageBufferOffsetAlignment = property.limits.minStorageBufferOffsetAlignment;
-
+  *pSorter = sorter;
   return VK_SUCCESS;
+
+fail:
+  for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) vkDestroyPipeline(device, pipelines[i], NULL);
+  for (i = 0; i < VRDX_PIPELINE_COUNT; ++i) vkDestroyShaderModule(device, shaderModules[i], NULL);
+  vkDestroyPipelineLayout(device, pipelineLayout, NULL);
+  vkDestroyDescriptorSetLayout(device, descriptorSetLayout, NULL);
+  return result;
 }
 
 void vrdxDestroySorter(VrdxSorter sorter) {
@@ -278,23 +365,16 @@ void vrdxDestroySorter(VrdxSorter sorter) {
 
   vkDestroyPipelineLayout(sorter->device, sorter->pipelineLayout, NULL);
   vkDestroyDescriptorSetLayout(sorter->device, sorter->descriptorSetLayout, NULL);
-  delete sorter;
+  free(sorter);
 }
-
-struct VrdxSorterStorageLayout {
-  VkDeviceSize size;
-  VkDeviceSize histogramOffset;
-  VkDeviceSize inoutOffset;
-  VkDeviceSize inoutSize;
-};
 
 static void vrdxGetSorterStorageLayout(VrdxSorter sorter, uint32_t maxElementCount,
                                        VrdxSortMode sortMode, VrdxSorterStorageLayout* layout) {
-  auto align = Max(sorter->minStorageBufferOffsetAlignment, GPU_CACHE_LINE_SIZE);
-  VkDeviceSize elementCountSize = Align(sizeof(uint32_t), align);
-  VkDeviceSize histogramSize = HistogramSize(maxElementCount, align);
-  VkDeviceSize inoutSize = InoutSize(maxElementCount, align);
-  uint32_t inoutSlots = sortMode == VRDX_SORT_MODE_KEY_VALUE ? 2 : 1;
+  VkDeviceSize align = vrdxMax(sorter->minStorageBufferOffsetAlignment, VRDX_GPU_CACHE_LINE_SIZE);
+  VkDeviceSize elementCountSize = vrdxAlign(sizeof(uint32_t), align);
+  VkDeviceSize histogramSize = vrdxHistogramSize(maxElementCount, align);
+  VkDeviceSize inoutSize = vrdxInoutSize(maxElementCount, align);
+  VkDeviceSize inoutSlots = sortMode == VRDX_SORT_MODE_KEY_VALUE ? 2 : 1;
 
   layout->histogramOffset = elementCountSize;
   layout->inoutOffset = elementCountSize + histogramSize;
@@ -324,26 +404,28 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
   VkQueryPool queryPool = pSortInfo->queryPool;
   uint32_t query = pSortInfo->query;
 
-  VkDevice device = sorter->device;
   VkPipelineLayout pipelineLayout = sorter->pipelineLayout;
   PFN_vkCmdPushDescriptorSet cmdPushDescriptorSet = sorter->cmdPushDescriptorSet;
+  int keyValue = valuesBuffer != VK_NULL_HANDLE;
 
-  uint32_t partitionCount = RoundUp(elementCount, PARTITION_SIZE);
+  uint32_t partitionCount = vrdxRoundUp(elementCount, VRDX_PARTITION_SIZE);
 
   VrdxSorterStorageLayout layout;
-  VrdxSortMode sortMode = valuesBuffer ? VRDX_SORT_MODE_KEY_VALUE : VRDX_SORT_MODE_KEYS_ONLY;
+  VrdxSortMode sortMode = keyValue ? VRDX_SORT_MODE_KEY_VALUE : VRDX_SORT_MODE_KEYS_ONLY;
   vrdxGetSorterStorageLayout(sorter, elementCount, sortMode, &layout);
 
   VkDeviceSize histogramOffset = storageOffset + layout.histogramOffset;
   VkDeviceSize inoutOffset = storageOffset + layout.inoutOffset;
   VkDeviceSize inoutSize = layout.inoutSize;
-  VkDeviceSize inputSize = elementCount * sizeof(uint32_t);
+  VkDeviceSize inputSize = (VkDeviceSize)elementCount * sizeof(uint32_t);
+  VkDeviceSize globalHistogramSize = sizeof(uint32_t) * 4 * VRDX_RADIX;
+  uint32_t i;
 
-  if (queryPool) {
+  if (queryPool != VK_NULL_HANDLE) {
     vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, queryPool, query + 0);
   }
 
-  if (elementCountBuffer) {
+  if (elementCountBuffer != VK_NULL_HANDLE) {
     // copy elementCount
     VkBufferCopy region;
     region.srcOffset = elementCountOffset;
@@ -357,39 +439,32 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
   }
 
   // reset global histogram. partition histogram is set by shader.
-  vkCmdFillBuffer(commandBuffer, storageBuffer, histogramOffset, 4 * RADIX * sizeof(uint32_t), 0);
+  vkCmdFillBuffer(commandBuffer, storageBuffer, histogramOffset, globalHistogramSize, 0);
 
-  VkMemoryBarrier2 memoryBarrier2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-  VkDependencyInfo depInfo = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-  depInfo.memoryBarrierCount = 1;
-  depInfo.pMemoryBarriers = &memoryBarrier2;
+  vrdxComputeBarrier(commandBuffer, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-  memoryBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-  memoryBarrier2.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  memoryBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-  memoryBarrier2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-  vkCmdPipelineBarrier2(commandBuffer, &depInfo);
-
-  if (queryPool) {
+  if (queryPool != VK_NULL_HANDLE) {
     vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, queryPool, query + 1);
   }
 
-  PushConstants pushConstants;
-  for (int i = 0; i < 4; ++i) {
+  for (i = 0; i < 4; ++i) {
+    VrdxPushConstants pushConstants;
+    VkDescriptorBufferInfo buffers[VRDX_BINDING_COUNT];
+    VkWriteDescriptorSet writes[VRDX_BINDING_COUNT];
+    uint32_t writeCount = keyValue ? 7 : 5;
+    uint32_t j;
+
     pushConstants.pass = i;
 
-    int writeCount = 5;
-    VkDescriptorBufferInfo buffers[7];
-    buffers[0] = {storageBuffer, storageOffset, sizeof(elementCount)};
-    buffers[1] = {storageBuffer, histogramOffset, sizeof(uint32_t) * 4 * RADIX};
-    buffers[2] = {storageBuffer, histogramOffset + sizeof(uint32_t) * 4 * RADIX,
-                  sizeof(uint32_t) * partitionCount * RADIX};
-    buffers[3] = {keysBuffer, keysOffset, inputSize};
-    buffers[4] = {storageBuffer, inoutOffset, inoutSize};
-    if (valuesBuffer) {
-      writeCount = 7;
-      buffers[5] = {valuesBuffer, valuesOffset, inputSize};
-      buffers[6] = {storageBuffer, inoutOffset + inoutSize, inoutSize};
+    buffers[0] = vrdxBufferInfo(storageBuffer, storageOffset, sizeof(elementCount));
+    buffers[1] = vrdxBufferInfo(storageBuffer, histogramOffset, globalHistogramSize);
+    buffers[2] = vrdxBufferInfo(storageBuffer, histogramOffset + globalHistogramSize,
+                                sizeof(uint32_t) * (VkDeviceSize)partitionCount * VRDX_RADIX);
+    buffers[3] = vrdxBufferInfo(keysBuffer, keysOffset, inputSize);
+    buffers[4] = vrdxBufferInfo(storageBuffer, inoutOffset, inoutSize);
+    if (keyValue) {
+      buffers[5] = vrdxBufferInfo(valuesBuffer, valuesOffset, inputSize);
+      buffers[6] = vrdxBufferInfo(storageBuffer, inoutOffset + inoutSize, inoutSize);
     }
 
     // switch in->out to out->in for pass 1, pass 3
@@ -397,27 +472,27 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
       VkDescriptorBufferInfo tmp = buffers[3];
       buffers[3] = buffers[4];
       buffers[4] = tmp;
-      if (valuesBuffer) {
+      if (keyValue) {
         tmp = buffers[5];
         buffers[5] = buffers[6];
         buffers[6] = tmp;
       }
     }
 
-    VkWriteDescriptorSet writes[7];
-    for (int i = 0; i < writeCount; ++i) {
-      writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-      writes[i].dstSet = 0;
-      writes[i].dstBinding = i;
-      writes[i].descriptorCount = 1;
-      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[i].pBufferInfo = &buffers[i];
+    memset(writes, 0, sizeof(writes));
+    for (j = 0; j < writeCount; ++j) {
+      writes[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[j].dstSet = VK_NULL_HANDLE;
+      writes[j].dstBinding = j;
+      writes[j].descriptorCount = 1;
+      writes[j].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[j].pBufferInfo = &buffers[j];
     }
 
     cmdPushDescriptorSet(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0,
                          writeCount, writes);
 
-    vkCmdPushConstants(commandBuffer, sorter->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+    vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                        sizeof(pushConstants), &pushConstants);
 
     // upsweep
@@ -425,63 +500,51 @@ void vrdxCmdSort(VkCommandBuffer commandBuffer, VrdxSorter sorter, const VrdxSor
 
     vkCmdDispatch(commandBuffer, partitionCount, 1, 1);
 
-    if (queryPool) {
+    if (queryPool != VK_NULL_HANDLE) {
       vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool,
                           query + 2 + 3 * i + 0);
     }
 
     // spine
-    memoryBarrier2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    memoryBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    memoryBarrier2.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-    memoryBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    memoryBarrier2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-    vkCmdPipelineBarrier2(commandBuffer, &depInfo);
+    vrdxComputeBarrier(commandBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT);
 
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, sorter->spinePipeline);
 
-    vkCmdDispatch(commandBuffer, RADIX, 1, 1);
+    vkCmdDispatch(commandBuffer, VRDX_RADIX, 1, 1);
 
-    if (queryPool) {
+    if (queryPool != VK_NULL_HANDLE) {
       vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool,
                           query + 2 + 3 * i + 1);
     }
 
     // downsweep
-    memoryBarrier2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    memoryBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    memoryBarrier2.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-    memoryBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    memoryBarrier2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-    vkCmdPipelineBarrier2(commandBuffer, &depInfo);
+    vrdxComputeBarrier(commandBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT);
 
-    if (valuesBuffer) {
-      vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                        sorter->downsweepKeyValuePipeline);
-    } else {
-      vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, sorter->downsweepPipeline);
-    }
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      keyValue ? sorter->downsweepKeyValuePipeline : sorter->downsweepPipeline);
 
     vkCmdDispatch(commandBuffer, partitionCount, 1, 1);
 
-    if (queryPool) {
+    if (queryPool != VK_NULL_HANDLE) {
       vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool,
                           query + 2 + 3 * i + 2);
     }
 
     if (i < 3) {
-      memoryBarrier2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-      memoryBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-      memoryBarrier2.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-      memoryBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-      memoryBarrier2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-      vkCmdPipelineBarrier2(commandBuffer, &depInfo);
+      vrdxComputeBarrier(commandBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_2_SHADER_WRITE_BIT);
     }
   }
 
-  if (queryPool) {
+  if (queryPool != VK_NULL_HANDLE) {
     vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, queryPool, query + 14);
   }
 }
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif  // VRDX_IMPLEMENTATION

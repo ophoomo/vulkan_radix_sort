@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(vk_radix_sort VERSION 0.6.0 LANGUAGES CXX)
+project(vk_radix_sort VERSION 0.6.0 LANGUAGES C CXX)
 
 find_package(Vulkan REQUIRED)
 message(STATUS "Vulkan version: ${Vulkan_VERSION}")
@@ -45,6 +45,35 @@ add_custom_target(vk_radix_sort_header ALL
 )
 
 add_dependencies(vk_radix_sort vk_radix_sort_header)
+
+# C99 / C++ link smoke test
+if(PROJECT_IS_TOP_LEVEL)
+  enable_testing()
+
+  add_executable(vrdx_c_api_test
+    tests/c_api.c
+    tests/cpp_api.cc
+  )
+  set_target_properties(vrdx_c_api_test PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+  )
+  target_link_libraries(vrdx_c_api_test PRIVATE vk_radix_sort Vulkan::Vulkan)
+  add_dependencies(vrdx_c_api_test vk_radix_sort_header)
+  add_test(NAME vrdx_c_api COMMAND vrdx_c_api_test)
+
+  add_executable(vrdx_c_runtime_test tests/c_runtime.c)
+  set_target_properties(vrdx_c_runtime_test PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+  )
+  target_link_libraries(vrdx_c_runtime_test PRIVATE vk_radix_sort Vulkan::Vulkan)
+  add_dependencies(vrdx_c_runtime_test vk_radix_sort_header)
+  add_test(NAME vrdx_c_runtime COMMAND vrdx_c_runtime_test)
+  set_tests_properties(vrdx_c_runtime PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # bench
 if(PROJECT_IS_TOP_LEVEL)
